@@ -14,7 +14,11 @@ entry bar is set well above the noise floor.
 
   - Entry (flat only): EMA(15) above EMA(45) on 1-minute closes AND the
     close is more than 40 bps above the close 30 bars ago.
-  - Exit (holding only): EMA(15) below EMA(45).
+  - Exit (holding only): the whole position as soon as EMA(15) drops
+    below EMA(45), or the close falls 150 bps below the highest close
+    since entry (a trailing stop: on the dev window it never fires, so
+    it changes nothing there, but it caps the loss if a rally reverses
+    while the slow EMA is still pointing up).
   - One position at a time, full cash on entry, whole position on exit.
   - Orders fill at the next bar's open (1-bar latency), so every signal
     is computed from closes already seen; no look-ahead.
@@ -40,6 +44,7 @@ FAST_SPAN = 15
 SLOW_SPAN = 45
 LOOKBACK_BARS = 30
 ENTRY_THRESHOLD_BPS = 40
+TRAILING_STOP_BPS = 150
 MAX_SLIPPAGE_BPS = 10000
 
 
@@ -68,6 +73,8 @@ class Ema:
 closes = []
 fast_ema = Ema(FAST_SPAN)
 slow_ema = Ema(SLOW_SPAN)
+# Highest close since the current position was entered (None while flat).
+peak_since_entry = None
 
 
 def on_batch(state, batch):
@@ -78,6 +85,7 @@ def on_batch(state, batch):
     carries the bar that just closed; any order sent now fills at the
     next bar's open.
     """
+    global peak_since_entry
     bar = None
     for candidate in batch.get("bars", []):
         if candidate.get("symbol") == SYMBOL:
@@ -107,6 +115,7 @@ def on_batch(state, batch):
         notional = state.cash
         if notional < int(state.hello["fees"]["min_notional_quote_units"]):
             return []
+        peak_since_entry = close
         return [
             {
                 "side": "buy",
@@ -115,8 +124,14 @@ def on_batch(state, batch):
                 "max_slippage_bps": MAX_SLIPPAGE_BPS,
             }
         ]
-    # Holding: exit in full as soon as the fast EMA drops under the slow.
-    if fast_ema.value < slow_ema.value:
+    # Holding: exit in full as soon as the fast EMA drops under the slow,
+    # or the close falls 150 bps below the peak since entry.
+    if peak_since_entry is not None and close > peak_since_entry:
+        peak_since_entry = close
+    if fast_ema.value < slow_ema.value or (
+        peak_since_entry is not None
+        and close <= peak_since_entry * (1.0 - TRAILING_STOP_BPS / 10000.0)
+    ):
         return [
             {
                 "side": "sell",
